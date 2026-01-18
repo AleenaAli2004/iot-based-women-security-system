@@ -1,0 +1,304 @@
+#include <FS.h>
+#include <SPI.h>
+#include <SD.h>
+#include <WiFi.h>
+#include <TinyGPS++.h>
+#include <HTTPClient.h>
+#include <esp_system.h>
+#include <sstream>
+
+#define BUTTON 5
+#define BUZZER 23
+#define MIC 34
+
+#define RXD2 16
+#define TXD2 17
+#define GPS_BAUD 9600
+
+#define MISO 13
+#define MOSI 27
+#define SCK 26
+#define CS 25
+
+TinyGPSPlus gps;
+HardwareSerial gpsSerial(2);
+
+// WiFi
+const char *ssid = "YOUR_WIFI_SSID";
+const char *password = "YOUR_WIFI_PASSWORD";
+
+// Twilio
+const char *messaging_service_sid =  "YOUR_TWILIO_MESSAGING_SID";
+const char *account_sid = "YOUR_TWILIO_ACCOUNT_SID";
+const char *auth_token = "YOUR_TWILIO_AUTH_TOKEN";
+const char *from_number = "YOUR_TWILIO_FROM_NUMBER";
+const char *to_numbers[] = { "RECIPIENT_PHONE_NUMBER" };
+
+// Supabase
+const char *supabase_url = "YOUR_SUPABASE_URL";
+const char *service_key = "YOUR_SUPABASE_SERVICE_KEY";
+const char *bucket = "YOUR_SUPABASE_BUCKET_NAME";
+
+// Recording parameters
+const int SAMPLE_RATE = 8000;    // in Hz
+const int RECORD_DURATION = 15;  // in seconds
+const int BIT_DEPTH = 16;        // bits per sample
+
+// debounce
+int buttonState = LOW;
+int lastButtonState = LOW;
+unsigned long lastDebounceTime = 0;
+unsigned long debounceDelay = 50;
+
+bool sms_sent = false;
+TaskHandle_t buzzerTaskHandle = NULL;
+
+bool isButtonPressed() {
+  int reading = digitalRead(BUTTON);
+
+  if (reading != lastButtonState) {
+    lastDebounceTime = millis();
+  }
+
+  if ((millis() - lastDebounceTime) > debounceDelay) {
+    if (reading != buttonState) {
+      buttonState = reading;
+    }
+  }
+
+  lastButtonState = reading;
+  return buttonState == HIGH;
+}
+
+// dataSize: the size (in bytes) of the audio data that follows.
+void writeWavHeader(File file, uint32_t dataSize) {
+  uint16_t numChannels = 1;
+  uint32_t byteRate = SAMPLE_RATE * numChannels * (BIT_DEPTH / 8);
+  uint16_t blockAlign = numChannels * (BIT_DEPTH / 8);
+
+  // Rewind file to beginning
+  file.seek(0);
+
+  // RIFF header , wave file header
+  file.write((const uint8_t *)"RIFF", 4);
+  uint32_t chunkSize = 36 + dataSize;  // 4 + (8 + SubChunk1Size) + (8 + SubChunk2Size)
+  file.write((uint8_t *)&chunkSize, 4);
+  file.write((const uint8_t *)"WAVE", 4);
+
+  // fmt subchunk
+  file.write((const uint8_t *)"fmt ", 4);
+  uint32_t subChunk1Size = 16;  // PCM
+  file.write((uint8_t *)&subChunk1Size, 4);
+  uint16_t audioFormat = 1;  // PCM format
+  file.write((uint8_t *)&audioFormat, 2);
+  file.write((uint8_t *)&numChannels, 2);
+  file.write((uint8_t *)&SAMPLE_RATE, 4);
+  file.write((uint8_t *)&byteRate, 4);
+  file.write((uint8_t *)&blockAlign, 2);
+  file.write((uint8_t *)&BIT_DEPTH, 2);
+
+  // data subchunk
+  file.write((const uint8_t *)"data", 4);
+  file.write((uint8_t *)&dataSize, 4);
+}
+
+void recordAudio() {
+  File audioFile = SD.open("/audio.wav", FILE_WRITE);
+  if (!audioFile) {
+    Serial.println("Failed to create file");
+    return;
+  }
+
+  // Write a 44-byte placeholder for the WAV header.
+  for (int i = 0; i < 44; i++) {
+    audioFile.write(0);
+  }
+
+  uint32_t numSamples = 0;
+  unsigned long startMillis = millis();
+  unsigned long recordMillis = RECORD_DURATION * 1000;
+  unsigned long sampleInterval = 1000000 / SAMPLE_RATE;  // interval in microseconds
+  unsigned long nextSampleMicros = micros();
+
+  Serial.println("Recording started...");
+
+  // Record samples for the specified duration
+  while (millis() - startMillis < recordMillis) {
+    int rawValue = analogRead(MIC);
+    // Center the 12-bit ADC value (0-4095) around 0 and scale it to 16-bit.
+    // int16_t sample = (int16_t)((rawValue - 2048) << 4);
+    int16_t sample = (int16_t)((rawValue - 1500) * 32767.0 / 1500.0);
+    audioFile.write((uint8_t *)&sample, sizeof(sample));
+    numSamples++;
+
+    // Wait until the next sample time
+    nextSampleMicros += sampleInterval;
+    while (micros() < nextSampleMicros) {
+      // busy wait to maintain the sample rate
+    }
+  }
+
+  // Calculate the data size (in bytes)
+  uint32_t dataSize = numSamples * 2;  // 2 bytes per sample (16-bit)
+
+  // Now update the header with the correct sizes
+  writeWavHeader(audioFile, dataSize);
+
+  audioFile.close();
+  Serial.println("Recording complete!");
+}
+
+std::string uploadAudio() {
+  File audioFile = SD.open("/audio.wav");
+
+  HTTPClient http;
+  std::stringstream url_stream;
+  url_stream << supabase_url << "/storage/v1/object/" << bucket << "/audio" << esp_random() << ".wav";
+  std::string url = url_stream.str();
+
+  http.begin(url.c_str());
+  http.addHeader("Authorization", "Bearer " + String(service_key));
+  http.addHeader("Content-Type", "audio/wav");
+
+  Serial.println("Starting upload");
+  int httpResponseCode = http.sendRequest("POST", &audioFile, audioFile.size());
+
+  http.end();
+  audioFile.close();
+
+  if (httpResponseCode == 200) {
+    Serial.print("Upload successful: ");
+    return url;
+  } else {
+    Serial.print("Upload failed: ");
+    return "Audio upload failed";
+  }
+}
+
+
+void sendSMS(std::string audio_url) {
+  char body[256];
+  if (gps.satellites.value() > 3) {
+    snprintf(body, sizeof(body),
+             "HELP!!! HELP!!! HELP!!!\n"
+             "I am having an EMERGENGY\n"
+             "LOCATION DETAILS:\n"
+             "Latitude: %f\n"
+             "Longitude: %f\n"
+             "Altitude: %f\n"
+             "Audio: %s",
+             gps.location.lat(),
+             gps.location.lng(),
+             gps.altitude.meters(),
+             audio_url.c_str());
+  } else {
+    snprintf(body, sizeof(body),
+             "HELP!!! HELP!!! HELP!!!\n"
+             "I am having an EMERGENGY\n"
+             "LOCATION DETAILS:\n"
+             "GPS connection failed\n"
+             "Audio: %s",
+             audio_url.c_str());
+  }
+
+
+  std::stringstream url;
+  url << "https://api.twilio.com/2010-04-01/Accounts/" << account_sid << "/Messages";
+
+  HTTPClient http;
+  http.begin(url.str().c_str());
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  http.setAuthorization(account_sid, auth_token);
+
+  int n = sizeof(to_numbers) / sizeof(to_numbers[0]);
+  for (int i = 0; i < n; i++) {
+    std::stringstream urlEncodedBody;
+    urlEncodedBody << "MessagingServiceSid=" << messaging_service_sid << "&To=" << to_numbers[i] << "&Body=" << body;
+
+    int httpCode = http.POST(urlEncodedBody.str().c_str());
+
+    if (httpCode > 0) {
+      String payload = http.getString();
+      Serial.print("\nHTTP code: ");
+      Serial.println(httpCode);
+      Serial.print("\nResponse: ");
+      Serial.println(payload);
+    } else {
+      Serial.println("Error on HTTP request:");
+      Serial.println(httpCode);
+    }
+
+    if (httpCode == 201) {
+      Serial.print("\nSMS sent to ");
+    } else {
+      Serial.print("\Failed to send SMS to ");
+    }
+    Serial.println(to_numbers[i]);
+  }
+
+  http.end();
+}
+
+void setupWiFi() {
+  Serial.println("Connecting to WiFi network");
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Connecting...");
+    delay(500);
+  }
+  Serial.println("Connected!");
+}
+
+void setupSD() {
+  Serial.println("Mounting SD card");
+  SPI.begin(SCK, MISO, MOSI, CS);
+  while (!SD.begin(CS)) {
+    Serial.println("Mounting...");
+    delay(500);
+  }
+  Serial.println("SD Card mounted successfully!");
+}
+void beepBuzzer() {
+  unsigned long start_time = millis();
+  while (millis() - start_time < 10000) {
+    digitalWrite(BUZZER, HIGH);
+    delay(100);
+    digitalWrite(BUZZER, LOW);
+    delay(100);
+  }
+}
+
+void setup() {
+  pinMode(BUTTON, INPUT_PULLDOWN);
+  pinMode(BUZZER, OUTPUT);
+
+  Serial.begin(115200);
+  delay(3000);
+
+  gpsSerial.begin(GPS_BAUD, SERIAL_8N1, RXD2, TXD2);
+  Serial.println("Serial 2 started at 9600 baud rate");
+
+  setupWiFi();
+  setupSD();
+}
+
+void loop() {
+  while (gpsSerial.available() > 0) {
+    gps.encode(gpsSerial.read());
+  }
+
+  if (isButtonPressed()) {
+    if (sms_sent) {
+      return;
+    }
+
+    beepBuzzer();
+    recordAudio();
+    std::string url = uploadAudio();
+    sendSMS(url);
+
+    sms_sent = true;
+  } else {
+    sms_sent = false;
+  }
+}
